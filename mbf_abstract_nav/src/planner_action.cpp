@@ -53,6 +53,30 @@ PlannerAction::PlannerAction(
 {
   // informative topics: current navigation goal
   current_goal_pub_ = node->create_publisher<geometry_msgs::msg::PoseStamped>("~/current_goal", 1);
+
+  using State = AbstractPlannerExecution;
+  using Result = mbf_msgs::action::GetPath::Result;
+
+  state_results_ = {
+    {State::INITIALIZED,    PlannerStateResult(Completion::NONE, true)},
+    {State::STARTED,        PlannerStateResult(Completion::NONE, true)},
+    {State::PLANNING,       PlannerStateResult(Completion::NONE, true)},
+    {State::FOUND_PLAN,     PlannerStateResult(Completion::SUCCEED, false, 0, "", true, true)},
+    {State::STOPPED,        PlannerStateResult(Completion::ABORT, false, Result::STOPPED,
+                                               "Global planner has been stopped!")},
+    {State::CANCELED,       PlannerStateResult(Completion::ABORT, false, Result::CANCELED,
+                                               "Global planner has been canceled!")},
+    {State::NO_PLAN_FOUND,  PlannerStateResult(Completion::ABORT, false, 0, "", true)},
+    {State::MAX_RETRIES,    PlannerStateResult(Completion::ABORT, false, 0, "", true)},
+    {State::PAT_EXCEEDED,   PlannerStateResult(Completion::ABORT, false, Result::PAT_EXCEEDED,
+                                               "Global planner exceeded the patience time")},
+    {State::INTERNAL_ERROR, PlannerStateResult(Completion::ABORT, false, Result::INTERNAL_ERROR,
+                                               "Internal error: Unknown error thrown by the plugin!")},
+    {State::TF_ERROR,       PlannerStateResult(Completion::ABORT, false, Result::TF_ERROR,
+                                               "Could not transform the plan to the global frame!")},
+    {State::EMPTY_PATH,     PlannerStateResult(Completion::ABORT, false, Result::EMPTY_PATH,
+                                               "Global planner returned an empty path!")},
+  };
 }
 
 void PlannerAction::runImpl(const GoalHandlePtr &goal_handle, AbstractPlannerExecution &execution)
@@ -67,8 +91,6 @@ void PlannerAction::runImpl(const GoalHandlePtr &goal_handle, AbstractPlannerExe
   double tolerance = goal.tolerance;
   bool use_start_pose = goal.use_start_pose;
   current_goal_pub_->publish(goal.target_pose);
-
-  bool planner_active = true;
 
   if(use_start_pose)
   {
@@ -95,200 +117,131 @@ void PlannerAction::runImpl(const GoalHandlePtr &goal_handle, AbstractPlannerExe
     }
   }
 
-  AbstractPlannerExecution::PlanningState state_planning_input;
+  using Result = mbf_msgs::action::GetPath::Result;
 
-  std::vector<geometry_msgs::msg::PoseStamped> plan, global_plan;
-
-  while (planner_active && rclcpp::ok())
+  // TODO: INITIALIZED / start failure is handled separately
+  if (!execution.start(start_pose, goal.target_pose, tolerance))
   {
-    // get the current state of the planning thread
-    state_planning_input = execution.getState();
+    result->outcome = Result::INTERNAL_ERROR;
+    result->message = "Another thread is still planning!";
+    goal_handle->abort(result);
+    RCLCPP_ERROR_STREAM(rclcpp::get_logger(name_), result->message << " Canceling the action call.");
+    return;
+  }
 
-    if (goal_handle->is_canceling()) { // action client requested to cancel the action and our server accepted that request
-      result->outcome = mbf_msgs::action::GetPath::Result::CANCELED;
-      result->message = "Canceled by action client";
-      planner_active = false;
-      execution.cancel();
-      execution.stop();
-      execution.join();
-      goal_handle->canceled(result);
+  while (rclcpp::ok())
+  {
+    if (!handleClientCancel(goal_handle, execution))
+    {
+      // stop thread as client canceled 
       return;
     }
 
-    switch (state_planning_input)
+    // get the current state of the planning thread
+    const AbstractPlannerExecution::PlanningState state = execution.getState();
+
+    // cancel execution if watchdod timer exceeded 
+    cancelOnPatienceExceeded(state, execution);
+
+    // notify goal based on state and stop thread if terminal state
+    if (!notifyGoal(goal_handle, getStateResult(state), execution))
     {
-      case AbstractPlannerExecution::INITIALIZED:
-        RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "planner state: initialized");
-        if (!execution.start(start_pose, goal.target_pose, tolerance))
-        {
-          result->outcome = mbf_msgs::action::GetPath::Result::INTERNAL_ERROR;
-          result->message = "Another thread is still planning!";
-          goal_handle->abort(result);
-          RCLCPP_ERROR_STREAM(rclcpp::get_logger(name_), result->message << " Canceling the action call.");
-          planner_active = false;
-        }
-        break;
-
-      case AbstractPlannerExecution::STARTED:
-        RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "planner state: started");
-        break;
-
-      case AbstractPlannerExecution::STOPPED:
-        RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "planner state: stopped");
-        RCLCPP_WARN_STREAM(rclcpp::get_logger(name_), "Planning has been stopped rigorously!");
-        result->outcome = mbf_msgs::action::GetPath::Result::STOPPED;
-        result->message = "Global planner has been stopped!";
-        goal_handle->abort(result);
-        planner_active = false;
-        break;
-
-      case AbstractPlannerExecution::CANCELED:
-        RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "planner state: canceled");
-        RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "Global planner has been canceled successfully");
-        result->path.header.stamp = node_->now();
-        result->outcome = mbf_msgs::action::GetPath::Result::CANCELED;
-        result->message = "Global planner has been canceled!";
-        goal_handle->abort(result);
-        planner_active = false;
-        break;
-
-        // in progress
-      case AbstractPlannerExecution::PLANNING:
-        if (execution.isPatienceExceeded())
-        {
-          RCLCPP_INFO_STREAM(rclcpp::get_logger(name_), "Global planner patience has been exceeded! Cancel planning...");
-          execution.cancel();
-        }
-        else
-        {
-          RCLCPP_DEBUG_THROTTLE(rclcpp::get_logger(name_), *node_->get_clock(), 2000, "planner state: planning");
-        }
-        break;
-
-        // found a new plan
-      case AbstractPlannerExecution::FOUND_PLAN:
-        // set time stamp to now
-        result->path.header.stamp = node_->now();
-        plan = execution.getPlan();
-
-        RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "planner state: found plan with cost: " << execution.getCost());
-
-        if (!transformPlanToGlobalFrame(plan, global_plan))
-        {
-          result->outcome = mbf_msgs::action::GetPath::Result::TF_ERROR;
-          result->message = "Could not transform the plan to the global frame!";
-
-          RCLCPP_ERROR_STREAM(rclcpp::get_logger(name_), result->message << " Canceling the action call.");
-          goal_handle->abort(result);
-          planner_active = false;
-          break;
-        }
-
-        if (global_plan.empty())
-        {
-          result->outcome = mbf_msgs::action::GetPath::Result::EMPTY_PATH;
-          result->message = "Global planner returned an empty path!";
-
-          RCLCPP_ERROR_STREAM(rclcpp::get_logger(name_), result->message);
-          goal_handle->abort(result);
-          planner_active = false;
-          break;
-        }
-
-        result->path.poses = global_plan;
-        result->cost = execution.getCost();
-        result->outcome = execution.getOutcome();
-        result->message = execution.getMessage();
-        goal_handle->succeed(result);
-
-        planner_active = false;
-        break;
-
-        // no plan found
-      case AbstractPlannerExecution::NO_PLAN_FOUND:
-        RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "planner state: no plan found");
-        result->outcome = execution.getOutcome();
-        result->message = execution.getMessage();
-        goal_handle->abort(result);
-        planner_active = false;
-        break;
-
-      case AbstractPlannerExecution::MAX_RETRIES:
-        RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "Global planner reached the maximum number of retries");
-        result->outcome = execution.getOutcome();
-        result->message = execution.getMessage();
-        goal_handle->abort(result);
-        planner_active = false;
-        break;
-
-      case AbstractPlannerExecution::PAT_EXCEEDED:
-        RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "Global planner exceeded the patience time");
-        result->outcome = mbf_msgs::action::GetPath::Result::PAT_EXCEEDED;
-        result->message = "Global planner exceeded the patience time";
-        goal_handle->abort(result);
-        planner_active = false;
-        break;
-
-      case AbstractPlannerExecution::INTERNAL_ERROR:
-        RCLCPP_FATAL_STREAM(rclcpp::get_logger(name_), "Internal error: Unknown error thrown by the plugin!"); // TODO getMessage from planning
-        planner_active = false;
-        result->outcome = mbf_msgs::action::GetPath::Result::INTERNAL_ERROR;
-        result->message = "Internal error: Unknown error thrown by the plugin!";
-        goal_handle->abort(result);
-        break;
-
-      default:
-        result->outcome = mbf_msgs::action::GetPath::Result::INTERNAL_ERROR;
-        std::ostringstream ss;
-        ss << "Internal error: Unknown state in a move base flex planner execution with the number: "
-           << static_cast<int>(state_planning_input);
-        result->message = ss.str();
-        RCLCPP_FATAL_STREAM(rclcpp::get_logger(name_), result->message);
-        goal_handle->abort(result);
-        planner_active = false;
+      RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "\"" << name_ << "\" action ended properly.");
+      return;
     }
 
-
-    if (planner_active)
-    {
-      // try to sleep a bit
-      // normally this thread should be woken up from the planner execution thread
-      // in order to transfer the results to the controller.
-      execution.waitForStateUpdate(std::chrono::milliseconds(500));
-    }
-  }  // while (planner_active && ros::ok())
-
-  if (!planner_active)
-  {
-    RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "\"" << name_ << "\" action ended properly.");
+    // poll the execution state; also bounds the reaction time to client cancel and patience exceeded
+    rclcpp::sleep_for(std::chrono::milliseconds(10));
   }
-  else
+
+  RCLCPP_ERROR_STREAM(rclcpp::get_logger(name_), "\"" << name_ << "\" action has been stopped!");
+}
+
+bool PlannerAction::handleClientCancel(const GoalHandlePtr &goal_handle, AbstractPlannerExecution &execution) const
+{
+  // action client requested to cancel the action and our server accepted that request
+  if (!goal_handle->is_canceling())
   {
-    RCLCPP_ERROR_STREAM(rclcpp::get_logger(name_), "\"" << name_ << "\" action has been stopped!");
+    return true;
+  }
+
+  execution.cancel();
+  execution.stop();
+  execution.join();
+  return notifyGoal(goal_handle,
+                    PlannerStateResult(Completion::CANCELED, false, mbf_msgs::action::GetPath::Result::CANCELED,
+                                       "Canceled by action client"),
+                    execution);
+}
+
+void PlannerAction::cancelOnPatienceExceeded(AbstractPlannerExecution::PlanningState state,
+                                             AbstractPlannerExecution &execution) const
+{
+  if (state == AbstractPlannerExecution::PLANNING && execution.isPatienceExceeded())
+  {
+    RCLCPP_INFO_STREAM(rclcpp::get_logger(name_), "Global planner patience has been exceeded! Cancel planning...");
+    execution.cancel();
   }
 }
 
-bool PlannerAction::transformPlanToGlobalFrame(const std::vector<geometry_msgs::msg::PoseStamped>& plan,
-                                               std::vector<geometry_msgs::msg::PoseStamped>& global_plan)
+PlannerStateResult PlannerAction::getStateResult(AbstractPlannerExecution::PlanningState state) const
 {
-  global_plan.clear();
-  global_plan.reserve(plan.size());
-  std::vector<geometry_msgs::msg::PoseStamped>::const_iterator iter;
-  bool tf_success = false;
-  for (iter = plan.begin(); iter != plan.end(); ++iter)
+  const auto entry = state_results_.find(state);
+  if (entry != state_results_.end())
   {
-    geometry_msgs::msg::PoseStamped global_pose;
-    tf_success = mbf_utility::transformPose(node_, robot_info_->getTransformListener(), robot_info_->getGlobalFrame(),
-                                            robot_info_->getTfTimeout(), *iter, global_pose);
-    if (!tf_success)
-    {
-      RCLCPP_ERROR_STREAM(rclcpp::get_logger(name_), "Can not transform pose from the \"" << iter->header.frame_id << "\" frame into the \""
-                                                     << robot_info_->getGlobalFrame() << "\" frame !");
-      return false;
-    }
-    global_plan.push_back(global_pose);
+    return entry->second;
   }
-  return true;
+
+  std::ostringstream ss;
+  ss << "Internal error: Unknown state in a move base flex planner execution with the number: "
+     << static_cast<int>(state);
+  RCLCPP_FATAL_STREAM(rclcpp::get_logger(name_), ss.str());
+  return PlannerStateResult(Completion::ABORT, false, mbf_msgs::action::GetPath::Result::INTERNAL_ERROR, ss.str());
+}
+
+bool PlannerAction::notifyGoal(const GoalHandlePtr &goal_handle,
+                               const PlannerStateResult &state_result,
+                               const AbstractPlannerExecution &execution) const
+{
+  if (state_result.active)
+  {
+    return true;
+  }
+
+  auto result = std::make_shared<mbf_msgs::action::GetPath::Result>();
+  result->path.header.frame_id = robot_info_->getGlobalFrame();
+  result->path.header.stamp = node_->now();
+
+  if (state_result.use_execution_outcome)
+  {
+    result->outcome = execution.getOutcome();
+    result->message = execution.getMessage();
+  }
+  else
+  {
+    result->outcome = state_result.outcome;
+    result->message = state_result.message;
+  }
+
+  if (state_result.use_execution_plan)
+  {
+    result->path.poses = execution.getPlan();
+    result->cost = execution.getCost();
+  }
+
+  if (state_result.completion == Completion::SUCCEED)
+  {
+    goal_handle->succeed(result);
+  }
+  else if (state_result.completion == Completion::ABORT)
+  {
+    goal_handle->abort(result);
+  }
+  else if (state_result.completion == Completion::CANCELED)
+  {
+    goal_handle->canceled(result);
+  }
+  return false;
 }
 
 } /* namespace mbf_abstract_nav */

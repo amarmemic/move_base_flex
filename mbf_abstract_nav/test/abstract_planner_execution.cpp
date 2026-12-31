@@ -22,8 +22,10 @@ struct AbstractPlannerMock : public AbstractPlanner
 using mbf_abstract_nav::AbstractPlannerExecution;
 using testing::_;
 using testing::AtLeast;
+using testing::DoAll;
 using testing::InSequence;
 using testing::Return;
+using testing::SetArgReferee;
 using testing::Test;
 
 // setup the test-fixture
@@ -84,7 +86,11 @@ TEST_F(AbstractPlannerExecutionFixture, success)
 
   // the good case - we succeed
   // setup the expectation
-  EXPECT_CALL(*mock_planner_ptr_, makePlan(_, _, _, _, _, _)).WillOnce(Return(0));
+  PoseStamped plan_pose;
+  plan_pose.header.frame_id = "global_frame";
+  const std::vector<PoseStamped> plan{plan_pose};
+  EXPECT_CALL(*mock_planner_ptr_, makePlan(_, _, _, _, _, _))
+      .WillOnce(DoAll(SetArgReferee<3>(plan), Return(0)));
 
   // call and wait
   ASSERT_TRUE(planner_execution_ptr_->start(pose_, pose_, 0));

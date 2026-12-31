@@ -54,6 +54,8 @@
 
 #include <mbf_abstract_core/abstract_planner.hpp>
 
+#include <mbf_msgs/action/get_path.hpp>
+
 #include <mbf_utility/robot_information.hpp>
 #include <mbf_utility/navigation_utility.hpp>
 
@@ -130,7 +132,9 @@ namespace mbf_abstract_nav
       NO_PLAN_FOUND,///< No plan has been found (MAX_RETRIES and PAT_EXCEEDED are 0).
       CANCELED,     ///< The planner has been canceled.
       STOPPED,      ///< The planner has been stopped.
-      INTERNAL_ERROR///< An internal error occurred.
+      INTERNAL_ERROR,///< An internal error occurred.
+      TF_ERROR,     ///< The plan could not be transformed to the global frame.
+      EMPTY_PATH    ///< The planner returned an empty plan.
     };
 
     /**
@@ -232,6 +236,15 @@ namespace mbf_abstract_nav
         std::vector<geometry_msgs::msg::PoseStamped> &plan,
         double &cost,
         std::string &message);
+
+    /**
+     * @brief Transforms a plan to the global frame of the robot information.
+     * @param plan Input plan to be transformed.
+     * @param global_plan Output plan in the global frame.
+     * @return true, if the transformation succeeded, false otherwise
+     */
+    bool transformPlanToGlobalFrame(const std::vector<geometry_msgs::msg::PoseStamped>& plan,
+                                    std::vector<geometry_msgs::msg::PoseStamped>& global_plan) const;
 
     /**
      * @brief Sets the internal state, thread communication safe

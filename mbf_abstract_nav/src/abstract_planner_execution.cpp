@@ -268,6 +268,26 @@ uint32_t AbstractPlannerExecution::makePlan(const geometry_msgs::msg::PoseStampe
   return planner_->makePlan(start, goal, tolerance, plan, cost, message);
 }
 
+bool AbstractPlannerExecution::transformPlanToGlobalFrame(const std::vector<geometry_msgs::msg::PoseStamped>& plan,
+                                                          std::vector<geometry_msgs::msg::PoseStamped>& global_plan) const
+{
+  global_plan.clear();
+  global_plan.reserve(plan.size());
+  for (const geometry_msgs::msg::PoseStamped& pose : plan)
+  {
+    geometry_msgs::msg::PoseStamped global_pose;
+    if (!mbf_utility::transformPose(node_handle_, robot_info_->getTransformListener(), robot_info_->getGlobalFrame(),
+                                    robot_info_->getTfTimeout(), pose, global_pose))
+    {
+      RCLCPP_ERROR_STREAM(node_handle_->get_logger(), "Can not transform pose from the \"" << pose.header.frame_id
+                          << "\" frame into the \"" << robot_info_->getGlobalFrame() << "\" frame !");
+      return false;
+    }
+    global_plan.push_back(global_pose);
+  }
+  return true;
+}
+
 void AbstractPlannerExecution::run()
 {
   setState(STARTED, false);
@@ -334,6 +354,9 @@ void AbstractPlannerExecution::run()
         outcome_ = makePlan(current_start, current_goal, current_tolerance, plan, cost, message_);
         bool success = outcome_ < 10;
 
+        std::vector<geometry_msgs::msg::PoseStamped> global_plan;
+        const bool transformed = success && transformPlanToGlobalFrame(plan, global_plan);
+
         std::lock_guard<std::mutex> guard(configuration_mutex_);
 
         if (cancel_ && !isPatienceExceeded())
@@ -342,12 +365,26 @@ void AbstractPlannerExecution::run()
                              "The planner \"" << name_ << "\" has been canceled!");  // but not due to patience exceeded
           setState(CANCELED, true);
         }
+        else if (success && !transformed)
+        {
+          outcome_ = mbf_msgs::action::GetPath::Result::TF_ERROR;
+          message_ = "Could not transform the plan to the global frame!";
+          RCLCPP_ERROR_STREAM(node_handle_->get_logger(), message_);
+          setState(TF_ERROR, true);
+        }
+        else if (success && global_plan.empty())
+        {
+          outcome_ = mbf_msgs::action::GetPath::Result::EMPTY_PATH;
+          message_ = "Global planner returned an empty path!";
+          RCLCPP_ERROR_STREAM(node_handle_->get_logger(), message_);
+          setState(EMPTY_PATH, true);
+        }
         else if (success)
         {
           RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Successfully found a plan.");
 
           std::lock_guard<std::mutex> plan_mtx_guard(plan_mtx_);
-          plan_ = plan;
+          plan_ = global_plan;
           cost_ = cost;
           // estimate the cost based on the distance if its zero.
           if (cost_ == 0)
