@@ -41,6 +41,7 @@
 #ifndef MBF_ABSTRACT_NAV__ABSTRACT_PLANNER_EXECUTION_HPP_
 #define MBF_ABSTRACT_NAV__ABSTRACT_PLANNER_EXECUTION_HPP_
 
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <string>
@@ -162,25 +163,33 @@ namespace mbf_abstract_nav
     virtual bool cancel();
 
     /**
-     * @brief Sets a new goal pose for the planner execution
+     * @brief Sets a new goal pose for the planner execution; the planning loop takes it over in its next cycle.
+     * @note Lock-free handover, see has_new_goal_: only a single thread may call the setters of this execution.
      * @param goal the new goal pose
      * @param tolerance tolerance to the goal for the planning
+     * @return false if the previous goal has not been taken over yet; the new goal is dropped in this case
      */
-    void setNewGoal(const geometry_msgs::msg::PoseStamped &goal, double tolerance);
+    bool setNewGoal(const geometry_msgs::msg::PoseStamped &goal, double tolerance);
 
     /**
-     * @brief Sets a new start pose for the planner execution
+     * @brief Sets a new start pose for the planner execution; the planning loop takes it over in its next cycle.
+     * @note Lock-free handover, see has_new_start_: only a single thread may call the setters of this execution.
      * @param start new start pose
+     * @return false if the previous start has not been taken over yet; the new start is dropped in this case
      */
-    void setNewStart(const geometry_msgs::msg::PoseStamped &start);
+    bool setNewStart(const geometry_msgs::msg::PoseStamped &start);
 
     /**
-     * @brief Sets a new star and goal pose for the planner execution
+     * @brief Sets a new start and goal pose for the planner execution.
+     * @note Lock-free handover, see has_new_start_ and has_new_goal_: only a single thread may call the setters
+     *       of this execution. Start and goal are handed over separately, so the planning loop may run one cycle
+     *       with the new start and the previous goal.
      * @param start new start pose
      * @param goal new goal pose
      * @param tolerance tolerance to the new goal for the planning
+     * @return false if the previous start or goal has not been taken over yet; nothing is set in this case
      */
-    void setNewStartAndGoal(const geometry_msgs::msg::PoseStamped& start, const geometry_msgs::msg::PoseStamped& goal,
+    bool setNewStartAndGoal(const geometry_msgs::msg::PoseStamped& start, const geometry_msgs::msg::PoseStamped& goal,
                             double tolerance);
 
     /**
@@ -238,6 +247,16 @@ namespace mbf_abstract_nav
         std::string &message);
 
     /**
+     * @brief Takes over a new start pose, goal pose and tolerance, if they have been set since the last call.
+     * @param current_start Start pose used for planning; replaced if a new start pose is available.
+     * @param current_goal Goal pose used for planning; replaced if a new goal pose is available.
+     * @param current_tolerance Goal tolerance used for planning; replaced together with the goal pose.
+     */
+    void updateStartAndGoalIfRequested(geometry_msgs::msg::PoseStamped& current_start,
+                                       geometry_msgs::msg::PoseStamped& current_goal,
+                                       double& current_tolerance);
+
+    /**
      * @brief Transforms a plan to the global frame of the robot information.
      * @param plan Input plan to be transformed.
      * @param global_plan Output plan in the global frame.
@@ -249,19 +268,11 @@ namespace mbf_abstract_nav
     /**
      * @brief Sets the internal state, thread communication safe
      * @param state the current state
-     * @param signalling set true to trigger the condition-variable for state-update
      */
-    void setState(PlanningState state, bool signalling);
-
-
-    //! mutex to handle safe thread communication for the current state
-    mutable std::mutex state_mtx_;
+    void setState(PlanningState state);
 
     //! mutex to handle safe thread communication for the plan and plan-costs
     mutable std::mutex plan_mtx_;
-
-    //! mutex to handle safe thread communication for the goal and start pose.
-    mutable std::mutex goal_start_mtx_;
 
     //! mutex to handle safe thread communication for the planning_ flag.
     mutable std::mutex planning_mtx_;
@@ -269,11 +280,17 @@ namespace mbf_abstract_nav
     //! dynamic reconfigure mutex for a thread safe communication
     mutable std::mutex configuration_mutex_;
 
-    //! true, if a new goal pose has been set, until it is used.
-    bool has_new_goal_;
+    /**
+     * Lock-free handover of a new goal_ / tolerance_ from the setter thread to the planning loop:
+     * false: goal_ and tolerance_ belong to the setter, which may write them and then sets the flag.
+     * true:  they belong to the planning loop, which copies them and then resets the flag.
+     * Assumption: there is only a single setter thread. This holds as each goal gets its own execution, which is
+     * only used by the action thread of that goal. Concurrent setter calls from several threads are not supported.
+     */
+    std::atomic<bool> has_new_goal_;
 
-    //! true, if a new start pose has been set, until it is used.
-    bool has_new_start_;
+    //! Lock-free handover of a new start_; same protocol and assumption as has_new_goal_.
+    std::atomic<bool> has_new_start_;
 
     //! the last call start time, updated each cycle. Wall clock (steady), not the node clock: with sim time
     //! running faster than real time, the planner's compute time would otherwise eat up the patience
@@ -317,7 +334,7 @@ namespace mbf_abstract_nav
     std::string global_frame_;
 
     //! current internal state
-    PlanningState state_;
+    std::atomic<PlanningState> state_;
 
     //! the node handle ptr
     rclcpp::Node::SharedPtr node_handle_;
