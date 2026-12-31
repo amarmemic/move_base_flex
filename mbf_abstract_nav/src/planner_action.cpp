@@ -225,7 +225,10 @@ bool PlannerAction::notifyGoal(const GoalHandlePtr &goal_handle,
 
   if (state_result.use_execution_plan)
   {
-    result->path.poses = execution.getPlan();
+    if (const auto plan = execution.getPlan())
+    {
+      result->path.poses = *plan;
+    }
     result->cost = execution.getCost();
   }
 

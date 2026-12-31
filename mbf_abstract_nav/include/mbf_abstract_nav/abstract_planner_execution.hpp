@@ -48,6 +48,7 @@
 #include <vector>
 #include <mutex>
 #include <memory>
+#include <optional>
 #include <rclcpp/parameter.hpp>
 #include "rclcpp/rclcpp.hpp"
 
@@ -103,15 +104,19 @@ namespace mbf_abstract_nav
     virtual ~AbstractPlannerExecution();
     
     /**
-     * @brief Returns a new plan, if one is available.
+     * @brief Returns the plan found by the planning loop.
+     * @return the plan in the global frame, or std::nullopt if the state is not FOUND_PLAN
      */
-    std::vector<geometry_msgs::msg::PoseStamped> getPlan() const;
+    std::optional<std::vector<geometry_msgs::msg::PoseStamped>> getPlan() const;
 
     /**
-     * @brief Returns the last time a valid plan was available.
-     * @return time, the last valid plan was available.
+     * @brief Returns the time the plan was found.
+     * @return time the plan was found, or std::nullopt if the state is not FOUND_PLAN
+     * @todo Clarify if this is still needed: there is no caller, and last_valid_plan_time_ is also set at the start
+     *       of run(), before any valid plan exists. Either move it together with plan_ and cost_ into one plan
+     *       result or remove it.
      */
-    rclcpp::Time getLastValidPlanTime() const;
+    std::optional<rclcpp::Time> getLastValidPlanTime() const;
 
     /**
      * @brief Checks whether the patience was exceeded.
@@ -271,9 +276,6 @@ namespace mbf_abstract_nav
      */
     void setState(PlanningState state);
 
-    //! mutex to handle safe thread communication for the plan and plan-costs
-    mutable std::mutex plan_mtx_;
-
     //! mutex to handle safe thread communication for the planning_ flag.
     mutable std::mutex planning_mtx_;
 
@@ -299,7 +301,12 @@ namespace mbf_abstract_nav
     //! the last time a valid plan has been computed.
     rclcpp::Time last_valid_plan_time_;
 
-    //! current global plan
+    /**
+     * Global plan; written by the planning loop before it sets FOUND_PLAN and not written afterwards, so it is
+     * only read once the state is FOUND_PLAN (see getPlan). The same holds for last_valid_plan_time_.
+     * Assumption: start() is called only once per execution, as each goal gets its own execution. A second run
+     * would write plan_ again while it may still be read.
+     */
     std::vector<geometry_msgs::msg::PoseStamped> plan_;
 
     //! current global plan cost

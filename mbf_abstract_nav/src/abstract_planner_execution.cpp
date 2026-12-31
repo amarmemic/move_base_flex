@@ -158,9 +158,13 @@ void AbstractPlannerExecution::setState(PlanningState state)
 }
 
 
-rclcpp::Time AbstractPlannerExecution::getLastValidPlanTime() const
+std::optional<rclcpp::Time> AbstractPlannerExecution::getLastValidPlanTime() const
 {
-  std::lock_guard<std::mutex> guard(plan_mtx_);
+  // TODO: clarify if still needed, see header
+  if (state_ != FOUND_PLAN)
+  {
+    return std::nullopt;
+  }
   return last_valid_plan_time_;
 }
 
@@ -173,10 +177,12 @@ bool AbstractPlannerExecution::isPatienceExceeded() const
 }
 
 
-std::vector<geometry_msgs::msg::PoseStamped> AbstractPlannerExecution::getPlan() const
+std::optional<std::vector<geometry_msgs::msg::PoseStamped>> AbstractPlannerExecution::getPlan() const
 {
-  std::lock_guard<std::mutex> guard(plan_mtx_);
-  // copy plan and costs to output
+  if (state_ != FOUND_PLAN)
+  {
+    return std::nullopt;
+  }
   return plan_;
 }
 
@@ -398,7 +404,6 @@ void AbstractPlannerExecution::run()
         {
           RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Successfully found a plan.");
 
-          std::lock_guard<std::mutex> plan_mtx_guard(plan_mtx_);
           plan_ = global_plan;
           cost_ = cost;
           // estimate the cost based on the distance if its zero.
