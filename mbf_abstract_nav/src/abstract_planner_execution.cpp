@@ -149,27 +149,22 @@ AbstractPlannerExecution::reconfigure(std::vector<rclcpp::Parameter> parameters)
 
 typename AbstractPlannerExecution::PlanningState AbstractPlannerExecution::getState() const
 {
-  std::lock_guard<std::mutex> guard(state_mtx_);
   return state_;
 }
 
-void AbstractPlannerExecution::setState(PlanningState state, bool signalling)
+void AbstractPlannerExecution::setState(PlanningState state)
 {
-  std::lock_guard<std::mutex> guard(state_mtx_);
   state_ = state;
-
-  // we exit planning if we are signalling.
-  planning_ = !signalling;
-
-  // some states are quiet, most aren't
-  if(signalling)
-    condition_.notify_all();
 }
 
 
-rclcpp::Time AbstractPlannerExecution::getLastValidPlanTime() const
+std::optional<rclcpp::Time> AbstractPlannerExecution::getLastValidPlanTime() const
 {
-  std::lock_guard<std::mutex> guard(plan_mtx_);
+  // TODO: clarify if still needed, see header
+  if (state_ != FOUND_PLAN)
+  {
+    return std::nullopt;
+  }
   return last_valid_plan_time_;
 }
 
@@ -182,51 +177,84 @@ bool AbstractPlannerExecution::isPatienceExceeded() const
 }
 
 
-std::vector<geometry_msgs::msg::PoseStamped> AbstractPlannerExecution::getPlan() const
+std::optional<std::vector<geometry_msgs::msg::PoseStamped>> AbstractPlannerExecution::getPlan() const
 {
-  std::lock_guard<std::mutex> guard(plan_mtx_);
-  // copy plan and costs to output
+  if (state_ != FOUND_PLAN)
+  {
+    return std::nullopt;
+  }
   return plan_;
 }
 
 
-void AbstractPlannerExecution::setNewGoal(const geometry_msgs::msg::PoseStamped &goal, double tolerance)
+bool AbstractPlannerExecution::setNewGoal(const geometry_msgs::msg::PoseStamped &goal, double tolerance)
 {
-  std::lock_guard<std::mutex> guard(goal_start_mtx_);
+  const PlanningState state = getState();
+
+  if ((state != STARTED) && (state != PLANNING))
+  {
+    return false;  // planning is not running, nobody would take the goal over or is initializing
+  }
+
+  if (has_new_goal_)
+  {
+    return false;  // previous goal not taken over yet, so reject until executor react on previous request
+  }
+
   goal_ = goal;
   tolerance_ = tolerance;
   has_new_goal_ = true;
+  return true;
 }
 
 
-void AbstractPlannerExecution::setNewStart(const geometry_msgs::msg::PoseStamped &start)
+bool AbstractPlannerExecution::setNewStart(const geometry_msgs::msg::PoseStamped &start)
 {
-  std::lock_guard<std::mutex> guard(goal_start_mtx_);
+  const PlanningState state = state_;
+  if (state != STARTED && state != PLANNING)
+  {
+    return false;  // planning is not running, nobody would take the start over
+  }
+  if (has_new_start_)
+  {
+    return false;  // previous start not taken over yet
+  }
   start_ = start;
   has_new_start_ = true;
+  return true;
 }
 
-void AbstractPlannerExecution::setNewStartAndGoal(const geometry_msgs::msg::PoseStamped& start,
+// TODO: check this 
+bool AbstractPlannerExecution::setNewStartAndGoal(const geometry_msgs::msg::PoseStamped& start,
                                                   const geometry_msgs::msg::PoseStamped& goal,
                                                   double tolerance)
 {
-  std::lock_guard<std::mutex> guard(goal_start_mtx_);
+  const PlanningState state = state_;
+  if (state != STARTED && state != PLANNING)
+  {
+    return false;  // planning is not running, nobody would take start and goal over
+  }
+  if (has_new_start_ || has_new_goal_)
+  {
+    return false;  // previous start or goal not taken over yet
+  }
   start_ = start;
   goal_ = goal;
   tolerance_ = tolerance;
   has_new_start_ = true;
   has_new_goal_ = true;
+  return true;
 }
 
 bool AbstractPlannerExecution::start(const geometry_msgs::msg::PoseStamped& start,
                                      const geometry_msgs::msg::PoseStamped& goal, double tolerance)
 {
-  if (planning_)
+  // only one caller gets through; planning_ is reset when run() is left
+  bool expected = false;
+  if (!planning_.compare_exchange_strong(expected, true))
   {
-    return false;
+    return false;  // already planning
   }
-  std::lock_guard<std::mutex> guard(planning_mtx_);
-  planning_ = true;
   start_ = start;
   goal_ = goal;
   tolerance_ = tolerance;
@@ -268,138 +296,206 @@ uint32_t AbstractPlannerExecution::makePlan(const geometry_msgs::msg::PoseStampe
   return planner_->makePlan(start, goal, tolerance, plan, cost, message);
 }
 
+void AbstractPlannerExecution::tryStoreAsGlobalPlan(const std::vector<geometry_msgs::msg::PoseStamped>& plan,
+                                                    double cost)
+{
+  std::vector<geometry_msgs::msg::PoseStamped> global_plan;
+  if (!transformPlanToGlobalFrame(plan, global_plan))
+  {
+    outcome_ = mbf_msgs::action::GetPath::Result::TF_ERROR;
+    message_ = "Could not transform the plan to the global frame!";
+    RCLCPP_ERROR_STREAM(node_handle_->get_logger(), message_);
+    setState(TF_ERROR);
+    return;
+  }
+
+  if (global_plan.empty())
+  {
+    outcome_ = mbf_msgs::action::GetPath::Result::EMPTY_PATH;
+    message_ = "Global planner returned an empty path!";
+    RCLCPP_ERROR_STREAM(node_handle_->get_logger(), message_);
+    setState(EMPTY_PATH);
+    return;
+  }
+
+  RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Successfully found a plan.");
+
+  plan_ = global_plan;
+  cost_ = cost;
+  // estimate the cost based on the distance if its zero.
+  if (cost_ == 0)
+    cost_ = sumDistance(plan_.begin(), plan_.end());
+
+  last_valid_plan_time_ = node_handle_->now();
+  setState(FOUND_PLAN);
+}
+
+bool AbstractPlannerExecution::transformPlanToGlobalFrame(const std::vector<geometry_msgs::msg::PoseStamped>& plan,
+                                                          std::vector<geometry_msgs::msg::PoseStamped>& global_plan) const
+{
+  global_plan.clear();
+  global_plan.reserve(plan.size());
+  for (const geometry_msgs::msg::PoseStamped& pose : plan)
+  {
+    geometry_msgs::msg::PoseStamped global_pose;
+    if (!mbf_utility::transformPose(node_handle_, robot_info_->getTransformListener(), robot_info_->getGlobalFrame(),
+                                    robot_info_->getTfTimeout(), pose, global_pose))
+    {
+      RCLCPP_ERROR_STREAM(node_handle_->get_logger(), "Can not transform pose from the \"" << pose.header.frame_id
+                          << "\" frame into the \"" << robot_info_->getGlobalFrame() << "\" frame !");
+      return false;
+    }
+    global_plan.push_back(global_pose);
+  }
+  return true;
+}
+
+void AbstractPlannerExecution::updateStartAndGoalIfRequested(geometry_msgs::msg::PoseStamped& current_start,
+                                                             geometry_msgs::msg::PoseStamped& current_goal,
+                                                             double& current_tolerance)
+{
+  if (has_new_start_)
+  {
+    current_start = start_;
+    RCLCPP_INFO_STREAM(node_handle_->get_logger(), "A new start pose is available. Planning "
+                                                   "with the new start pose!");
+    const geometry_msgs::msg::Point& s = start_.pose.position;
+    RCLCPP_INFO_STREAM(node_handle_->get_logger(),
+                       "New planning start pose: (" << s.x << ", " << s.y << ", " << s.z << ")");
+  
+    has_new_start_ = false;
+  }
+  if (has_new_goal_)
+  {
+    current_goal = goal_;
+    current_tolerance = tolerance_;
+    RCLCPP_INFO_STREAM(
+        node_handle_->get_logger(),
+        "A new goal pose is available. Planning with the new goal pose and the tolerance: " << current_tolerance);
+    const geometry_msgs::msg::Point& g = goal_.pose.position;
+    RCLCPP_INFO_STREAM(node_handle_->get_logger(),
+                       "New goal pose: (" << g.x << ", " << g.y << ", " << g.z << ")");
+    has_new_goal_ = false;
+  }
+}
+
 void AbstractPlannerExecution::run()
 {
-  setState(STARTED, false);
-  std::lock_guard<std::mutex> guard(planning_mtx_);
+  // TODO: delete planning_ forever (check start handling)
   int retries = 0;
   geometry_msgs::msg::PoseStamped current_start = start_;
   geometry_msgs::msg::PoseStamped current_goal = goal_;
   double current_tolerance = tolerance_;
-
   last_call_start_time_ = std::chrono::steady_clock::now();
+
+  // TODO: why here valid because we start planning for first time ?
   last_valid_plan_time_ = node_handle_->now();
+
+  // start our planning; only after the initial copy of start and goal, the setters are accepted from now on
+  setState(STARTED);
 
   try
   {
-    while (planning_ && rclcpp::ok())
+    while (rclcpp::ok())
     {
       if (should_exit_)
       {
         // Early exit if should_exit_ is set
         handle_thread_interrupted();
+        planning_ = false;
         return;
       }
+
+      if (cancel_)
+      {
+        // Early exit if the planning has been canceled
+        RCLCPP_INFO_STREAM(node_handle_->get_logger(), "The global planner has been canceled!");
+        setState(CANCELED);
+        planning_ = false;
+        return;
+      }
+
+      // update start and goal at runtime
+      updateStartAndGoalIfRequested(current_start, current_goal, current_tolerance);
 
       // call the planner
       std::vector<geometry_msgs::msg::PoseStamped> plan;
       double cost = 0.0;
+      setState(PLANNING);
+      outcome_ = makePlan(current_start, current_goal, current_tolerance, plan, cost, message_);
+      const bool success = outcome_ < 10;
 
-      // lock goal start mutex
-      goal_start_mtx_.lock();
-      if (has_new_start_)
+      // dont let reconfigure while testing patience
+      std::lock_guard<std::mutex> guard(configuration_mutex_);
+
+      if (cancel_ && !isPatienceExceeded())
       {
-        has_new_start_ = false;
-        current_start = start_;
-        RCLCPP_INFO_STREAM(node_handle_->get_logger(), "A new start pose is available. Planning "
-                                                                           "with the new start pose!");
-        const geometry_msgs::msg::Point& s = start_.pose.position;
+        // Early exit if the planning has been canceled while planning, but not due to patience exceeded
+        RCLCPP_INFO_STREAM(node_handle_->get_logger(), "The planner \"" << name_ << "\" has been canceled!");
+        setState(CANCELED);
+        planning_ = false;
+        return;
+      }
+
+      // if plan created then try to store to global plan; ends the planning in any case
+      if (success)
+      {
+        tryStoreAsGlobalPlan(plan, cost);
+        planning_ = false;
+        return;
+      }
+
+      // check if max retries reached
+      if (max_retries_ > 0 && ++retries > max_retries_)
+      {
         RCLCPP_INFO_STREAM(node_handle_->get_logger(),
-                           "New planning start pose: (" << s.x << ", " << s.y << ", " << s.z << ")");
+                           "Planning reached max retries! (" << max_retries_ << ")");
+        setState(MAX_RETRIES);
+        planning_ = false;
+        return;
       }
-      if (has_new_goal_)
+
+      // check watchdog and leave if triggered
+      if (isPatienceExceeded())
       {
-        has_new_goal_ = false;
-        current_goal = goal_;
-        current_tolerance = tolerance_;
-        RCLCPP_INFO_STREAM(
-            node_handle_->get_logger(),
-            "A new goal pose is available. Planning with the new goal pose and the tolerance: " << current_tolerance);
-        const geometry_msgs::msg::Point& g = goal_.pose.position;
+        // Patience exceeded is handled at two levels: here to stop retrying planning when max_retries is
+        // disabled, and on the navigation server when the planner doesn't return for more that patience seconds.
+        // In the second case, the navigation server has tried to cancel planning (possibly without success, as
+        // old nav_core-based planners do not support canceling), and we add here the fact to the log for info
         RCLCPP_INFO_STREAM(node_handle_->get_logger(),
-                           "New goal pose: (" << g.x << ", " << g.y << ", " << g.z << ")");
+                           "Planning patience (" << patience_.seconds() << "s) has been exceeded"
+                                                 << (cancel_ ? "; planner canceled!" : ""));
+        setState(PAT_EXCEEDED);
+        planning_ = false;
+        return;
       }
 
-      // unlock goal
-      goal_start_mtx_.unlock();
-      if (cancel_)
+      // if retries are disabled then return with NO_PLAN_FOUND immediatly
+      if (max_retries_ == 0)
       {
-        RCLCPP_INFO_STREAM(node_handle_->get_logger(), "The global planner has been canceled!");
-        setState(CANCELED, true);
+        RCLCPP_INFO_STREAM(node_handle_->get_logger(),"Planning could not find a plan!");
+        setState(NO_PLAN_FOUND);
+        planning_ = false;
+        return;
       }
-      else
-      {
-        setState(PLANNING, false);
 
-        outcome_ = makePlan(current_start, current_goal, current_tolerance, plan, cost, message_);
-        bool success = outcome_ < 10;
-
-        std::lock_guard<std::mutex> guard(configuration_mutex_);
-
-        if (cancel_ && !isPatienceExceeded())
-        {
-          RCLCPP_INFO_STREAM(node_handle_->get_logger(),
-                             "The planner \"" << name_ << "\" has been canceled!");  // but not due to patience exceeded
-          setState(CANCELED, true);
-        }
-        else if (success)
-        {
-          RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Successfully found a plan.");
-
-          std::lock_guard<std::mutex> plan_mtx_guard(plan_mtx_);
-          plan_ = plan;
-          cost_ = cost;
-          // estimate the cost based on the distance if its zero.
-          if (cost_ == 0)
-            cost_ = sumDistance(plan_.begin(), plan_.end());
-
-          last_valid_plan_time_ = node_handle_->now();
-          setState(FOUND_PLAN, true);
-        }
-        else if (max_retries_ > 0 && ++retries > max_retries_)
-        {
-          RCLCPP_INFO_STREAM(node_handle_->get_logger(),
-                             "Planning reached max retries! (" << max_retries_ << ")");
-          setState(MAX_RETRIES, true);
-        }
-        else if (isPatienceExceeded())
-        {
-          // Patience exceeded is handled at two levels: here to stop retrying planning when max_retries is
-          // disabled, and on the navigation server when the planner doesn't return for more that patience seconds.
-          // In the second case, the navigation server has tried to cancel planning (possibly without success, as
-          // old nav_core-based planners do not support canceling), and we add here the fact to the log for info
-          RCLCPP_INFO_STREAM(node_handle_->get_logger(),
-                             "Planning patience (" << patience_.seconds() << "s) has been exceeded"
-                                                   << (cancel_ ? "; planner canceled!" : ""));
-          setState(PAT_EXCEEDED, true);
-        }
-        else if (max_retries_ == 0)
-        {
-          RCLCPP_INFO_STREAM(node_handle_->get_logger(),"Planning could not find a plan!");
-          setState(NO_PLAN_FOUND, true);
-        }
-        else
-        {
-          RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Planning could not find a plan! "
-                                                                                "Trying again...");
-        }
-      }
-    } // while (planning_ && ros::ok())
+      RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Planning could not find a plan! "
+                                                                            "Trying again...");
+    } // while (rclcpp::ok())
   }
   catch (...)
   {
     RCLCPP_WARN_STREAM(node_handle_->get_logger(), "Unknown error occurred.");
-    setState(INTERNAL_ERROR, true);
-    condition_.notify_all();
+    setState(INTERNAL_ERROR);
   }
+  planning_ = false;
 }
 
 void AbstractPlannerExecution::handle_thread_interrupted()
 {
   // Planner thread interrupted; probably we have exceeded planner patience
   RCLCPP_WARN_STREAM(node_handle_->get_logger(), "Planner thread interrupted!");
-  setState(STOPPED, true);
-  condition_.notify_all();
+  setState(STOPPED);
 }
 
 } /* namespace mbf_abstract_nav */

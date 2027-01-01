@@ -41,6 +41,7 @@
 #ifndef MBF_ABSTRACT_NAV__PLANNER_ACTION_HPP_
 #define MBF_ABSTRACT_NAV__PLANNER_ACTION_HPP_
 
+#include <map>
 #include <memory>
 
 #include <rclcpp/rclcpp.hpp>
@@ -51,6 +52,7 @@
 
 #include "mbf_abstract_nav/abstract_action_base.hpp"
 #include "mbf_abstract_nav/abstract_planner_execution.hpp"
+#include "mbf_abstract_nav/planner_state_result.hpp"
 
 
 namespace mbf_abstract_nav {
@@ -73,18 +75,38 @@ class PlannerAction : public AbstractActionBase<mbf_msgs::action::GetPath, Abstr
  protected:
 
   /**
-   * @brief Transforms a plan to the global frame (global_frame_) coord system.
-   * @param plan Input plan to be transformed.
-   * @param global_plan Output plan, which is then transformed to the global frame.
-   * @return true, if the transformation succeeded, false otherwise
+   * @brief Completes the goal handle if the state result is not active anymore.
+   * @return the active flag of the state result; true means the planner is still active
    */
-   bool transformPlanToGlobalFrame(const std::vector<geometry_msgs::msg::PoseStamped>& plan,
-                                   std::vector<geometry_msgs::msg::PoseStamped>& global_plan);
+  bool notifyGoal(const GoalHandlePtr &goal_handle,
+                  const PlannerStateResult &state_result,
+                  const AbstractPlannerExecution &execution) const;
+
+  /**
+   * @brief Cancels the execution and completes the goal handle if the action client requested to cancel.
+   * @return true if the planner is still active, false if the goal has been canceled
+   */
+  bool handleClientCancel(const GoalHandlePtr &goal_handle, AbstractPlannerExecution &execution) const;
+
+  /**
+   * @brief Cancels the execution if the planner is still planning and its patience has been exceeded.
+   */
+  void cancelOnPatienceExceeded(AbstractPlannerExecution::PlanningState state,
+                                AbstractPlannerExecution &execution) const;
+
+  /**
+   * @brief Looks up the state result for the given execution state.
+   * @return the state result; for an unknown state an aborting internal error result
+   */
+  PlannerStateResult getStateResult(AbstractPlannerExecution::PlanningState state) const;
 
  private:
 
   //! Publisher to publish the current goal pose, which is used for path planning
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr current_goal_pub_;
+
+  //! Result per execution state; states not listed are treated as unknown
+  std::map<AbstractPlannerExecution::PlanningState, PlannerStateResult> state_results_;
 };
 
 } /* mbf_abstract_nav */
