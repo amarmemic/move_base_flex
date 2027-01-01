@@ -189,10 +189,18 @@ std::optional<std::vector<geometry_msgs::msg::PoseStamped>> AbstractPlannerExecu
 
 bool AbstractPlannerExecution::setNewGoal(const geometry_msgs::msg::PoseStamped &goal, double tolerance)
 {
+  const PlanningState state = getState();
+
+  if ((state != STARTED) && (state != PLANNING))
+  {
+    return false;  // planning is not running, nobody would take the goal over or is initializing
+  }
+
   if (has_new_goal_)
   {
-    return false;  // previous goal not taken over yet
+    return false;  // previous goal not taken over yet, so reject until executor react on previous request
   }
+
   goal_ = goal;
   tolerance_ = tolerance;
   has_new_goal_ = true;
@@ -202,6 +210,11 @@ bool AbstractPlannerExecution::setNewGoal(const geometry_msgs::msg::PoseStamped 
 
 bool AbstractPlannerExecution::setNewStart(const geometry_msgs::msg::PoseStamped &start)
 {
+  const PlanningState state = state_;
+  if (state != STARTED && state != PLANNING)
+  {
+    return false;  // planning is not running, nobody would take the start over
+  }
   if (has_new_start_)
   {
     return false;  // previous start not taken over yet
@@ -211,10 +224,16 @@ bool AbstractPlannerExecution::setNewStart(const geometry_msgs::msg::PoseStamped
   return true;
 }
 
+// TODO: check this 
 bool AbstractPlannerExecution::setNewStartAndGoal(const geometry_msgs::msg::PoseStamped& start,
                                                   const geometry_msgs::msg::PoseStamped& goal,
                                                   double tolerance)
 {
+  const PlanningState state = state_;
+  if (state != STARTED && state != PLANNING)
+  {
+    return false;  // planning is not running, nobody would take start and goal over
+  }
   if (has_new_start_ || has_new_goal_)
   {
     return false;  // previous start or goal not taken over yet
@@ -230,12 +249,12 @@ bool AbstractPlannerExecution::setNewStartAndGoal(const geometry_msgs::msg::Pose
 bool AbstractPlannerExecution::start(const geometry_msgs::msg::PoseStamped& start,
                                      const geometry_msgs::msg::PoseStamped& goal, double tolerance)
 {
-  if (planning_)
+  // only one caller gets through; planning_ is reset when run() is left
+  bool expected = false;
+  if (!planning_.compare_exchange_strong(expected, true))
   {
-    return false;
+    return false;  // already planning
   }
-  std::lock_guard<std::mutex> guard(planning_mtx_);
-  planning_ = true;
   start_ = start;
   goal_ = goal;
   tolerance_ = tolerance;
@@ -275,6 +294,40 @@ uint32_t AbstractPlannerExecution::makePlan(const geometry_msgs::msg::PoseStampe
                                             std::string& message)
 {
   return planner_->makePlan(start, goal, tolerance, plan, cost, message);
+}
+
+void AbstractPlannerExecution::tryStoreAsGlobalPlan(const std::vector<geometry_msgs::msg::PoseStamped>& plan,
+                                                    double cost)
+{
+  std::vector<geometry_msgs::msg::PoseStamped> global_plan;
+  if (!transformPlanToGlobalFrame(plan, global_plan))
+  {
+    outcome_ = mbf_msgs::action::GetPath::Result::TF_ERROR;
+    message_ = "Could not transform the plan to the global frame!";
+    RCLCPP_ERROR_STREAM(node_handle_->get_logger(), message_);
+    setState(TF_ERROR);
+    return;
+  }
+
+  if (global_plan.empty())
+  {
+    outcome_ = mbf_msgs::action::GetPath::Result::EMPTY_PATH;
+    message_ = "Global planner returned an empty path!";
+    RCLCPP_ERROR_STREAM(node_handle_->get_logger(), message_);
+    setState(EMPTY_PATH);
+    return;
+  }
+
+  RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Successfully found a plan.");
+
+  plan_ = global_plan;
+  cost_ = cost;
+  // estimate the cost based on the distance if its zero.
+  if (cost_ == 0)
+    cost_ = sumDistance(plan_.begin(), plan_.end());
+
+  last_valid_plan_time_ = node_handle_->now();
+  setState(FOUND_PLAN);
 }
 
 bool AbstractPlannerExecution::transformPlanToGlobalFrame(const std::vector<geometry_msgs::msg::PoseStamped>& plan,
@@ -328,131 +381,114 @@ void AbstractPlannerExecution::updateStartAndGoalIfRequested(geometry_msgs::msg:
 
 void AbstractPlannerExecution::run()
 {
-  // start our planning
-  setState(STARTED);
-
-  // prepare thread 
-  std::lock_guard<std::mutex> guard(planning_mtx_);
+  // TODO: delete planning_ forever (check start handling)
   int retries = 0;
   geometry_msgs::msg::PoseStamped current_start = start_;
   geometry_msgs::msg::PoseStamped current_goal = goal_;
   double current_tolerance = tolerance_;
-
   last_call_start_time_ = std::chrono::steady_clock::now();
+
+  // TODO: why here valid because we start planning for first time ?
   last_valid_plan_time_ = node_handle_->now();
+
+  // start our planning; only after the initial copy of start and goal, the setters are accepted from now on
+  setState(STARTED);
 
   try
   {
-    while (planning_ && rclcpp::ok())
+    while (rclcpp::ok())
     {
       if (should_exit_)
       {
         // Early exit if should_exit_ is set
         handle_thread_interrupted();
+        planning_ = false;
         return;
       }
 
-      // update start and goal at runtime 
+      if (cancel_)
+      {
+        // Early exit if the planning has been canceled
+        RCLCPP_INFO_STREAM(node_handle_->get_logger(), "The global planner has been canceled!");
+        setState(CANCELED);
+        planning_ = false;
+        return;
+      }
+
+      // update start and goal at runtime
       updateStartAndGoalIfRequested(current_start, current_goal, current_tolerance);
 
       // call the planner
       std::vector<geometry_msgs::msg::PoseStamped> plan;
       double cost = 0.0;
+      setState(PLANNING);
+      outcome_ = makePlan(current_start, current_goal, current_tolerance, plan, cost, message_);
+      const bool success = outcome_ < 10;
 
-      if (cancel_)
+      // dont let reconfigure while testing patience
+      std::lock_guard<std::mutex> guard(configuration_mutex_);
+
+      if (cancel_ && !isPatienceExceeded())
       {
-        RCLCPP_INFO_STREAM(node_handle_->get_logger(), "The global planner has been canceled!");
+        // Early exit if the planning has been canceled while planning, but not due to patience exceeded
+        RCLCPP_INFO_STREAM(node_handle_->get_logger(), "The planner \"" << name_ << "\" has been canceled!");
         setState(CANCELED);
         planning_ = false;
+        return;
       }
-      else
+
+      // if plan created then try to store to global plan; ends the planning in any case
+      if (success)
       {
-        setState(PLANNING);
-
-        outcome_ = makePlan(current_start, current_goal, current_tolerance, plan, cost, message_);
-        bool success = outcome_ < 10;
-
-        std::vector<geometry_msgs::msg::PoseStamped> global_plan;
-        const bool transformed = success && transformPlanToGlobalFrame(plan, global_plan);
-
-        std::lock_guard<std::mutex> guard(configuration_mutex_);
-
-        if (cancel_ && !isPatienceExceeded())
-        {
-          RCLCPP_INFO_STREAM(node_handle_->get_logger(),
-                             "The planner \"" << name_ << "\" has been canceled!");  // but not due to patience exceeded
-          setState(CANCELED);
-          planning_ = false;
-        }
-        else if (success && !transformed)
-        {
-          outcome_ = mbf_msgs::action::GetPath::Result::TF_ERROR;
-          message_ = "Could not transform the plan to the global frame!";
-          RCLCPP_ERROR_STREAM(node_handle_->get_logger(), message_);
-          setState(TF_ERROR);
-          planning_ = false;
-        }
-        else if (success && global_plan.empty())
-        {
-          outcome_ = mbf_msgs::action::GetPath::Result::EMPTY_PATH;
-          message_ = "Global planner returned an empty path!";
-          RCLCPP_ERROR_STREAM(node_handle_->get_logger(), message_);
-          setState(EMPTY_PATH);
-          planning_ = false;
-        }
-        else if (success)
-        {
-          RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Successfully found a plan.");
-
-          plan_ = global_plan;
-          cost_ = cost;
-          // estimate the cost based on the distance if its zero.
-          if (cost_ == 0)
-            cost_ = sumDistance(plan_.begin(), plan_.end());
-
-          last_valid_plan_time_ = node_handle_->now();
-          setState(FOUND_PLAN);
-          planning_ = false;
-        }
-        else if (max_retries_ > 0 && ++retries > max_retries_)
-        {
-          RCLCPP_INFO_STREAM(node_handle_->get_logger(),
-                             "Planning reached max retries! (" << max_retries_ << ")");
-          setState(MAX_RETRIES);
-          planning_ = false;
-        }
-        else if (isPatienceExceeded())
-        {
-          // Patience exceeded is handled at two levels: here to stop retrying planning when max_retries is
-          // disabled, and on the navigation server when the planner doesn't return for more that patience seconds.
-          // In the second case, the navigation server has tried to cancel planning (possibly without success, as
-          // old nav_core-based planners do not support canceling), and we add here the fact to the log for info
-          RCLCPP_INFO_STREAM(node_handle_->get_logger(),
-                             "Planning patience (" << patience_.seconds() << "s) has been exceeded"
-                                                   << (cancel_ ? "; planner canceled!" : ""));
-          setState(PAT_EXCEEDED);
-          planning_ = false;
-        }
-        else if (max_retries_ == 0)
-        {
-          RCLCPP_INFO_STREAM(node_handle_->get_logger(),"Planning could not find a plan!");
-          setState(NO_PLAN_FOUND);
-          planning_ = false;
-        }
-        else
-        {
-          RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Planning could not find a plan! "
-                                                                                "Trying again...");
-        }
+        tryStoreAsGlobalPlan(plan, cost);
+        planning_ = false;
+        return;
       }
-    } // while (planning_ && ros::ok())
+
+      // check if max retries reached
+      if (max_retries_ > 0 && ++retries > max_retries_)
+      {
+        RCLCPP_INFO_STREAM(node_handle_->get_logger(),
+                           "Planning reached max retries! (" << max_retries_ << ")");
+        setState(MAX_RETRIES);
+        planning_ = false;
+        return;
+      }
+
+      // check watchdog and leave if triggered
+      if (isPatienceExceeded())
+      {
+        // Patience exceeded is handled at two levels: here to stop retrying planning when max_retries is
+        // disabled, and on the navigation server when the planner doesn't return for more that patience seconds.
+        // In the second case, the navigation server has tried to cancel planning (possibly without success, as
+        // old nav_core-based planners do not support canceling), and we add here the fact to the log for info
+        RCLCPP_INFO_STREAM(node_handle_->get_logger(),
+                           "Planning patience (" << patience_.seconds() << "s) has been exceeded"
+                                                 << (cancel_ ? "; planner canceled!" : ""));
+        setState(PAT_EXCEEDED);
+        planning_ = false;
+        return;
+      }
+
+      // if retries are disabled then return with NO_PLAN_FOUND immediatly
+      if (max_retries_ == 0)
+      {
+        RCLCPP_INFO_STREAM(node_handle_->get_logger(),"Planning could not find a plan!");
+        setState(NO_PLAN_FOUND);
+        planning_ = false;
+        return;
+      }
+
+      RCLCPP_DEBUG_STREAM(node_handle_->get_logger(), "Planning could not find a plan! "
+                                                                            "Trying again...");
+    } // while (rclcpp::ok())
   }
   catch (...)
   {
     RCLCPP_WARN_STREAM(node_handle_->get_logger(), "Unknown error occurred.");
     setState(INTERNAL_ERROR);
-    planning_ = false;
   }
+  planning_ = false;
 }
 
 void AbstractPlannerExecution::handle_thread_interrupted()
@@ -460,7 +496,6 @@ void AbstractPlannerExecution::handle_thread_interrupted()
   // Planner thread interrupted; probably we have exceeded planner patience
   RCLCPP_WARN_STREAM(node_handle_->get_logger(), "Planner thread interrupted!");
   setState(STOPPED);
-  planning_ = false;
 }
 
 } /* namespace mbf_abstract_nav */

@@ -172,7 +172,8 @@ namespace mbf_abstract_nav
      * @note Lock-free handover, see has_new_goal_: only a single thread may call the setters of this execution.
      * @param goal the new goal pose
      * @param tolerance tolerance to the goal for the planning
-     * @return false if the previous goal has not been taken over yet; the new goal is dropped in this case
+     * @return false if the planning is not running (state neither STARTED nor PLANNING) or the previous goal
+     *         has not been taken over yet; the new goal is dropped in this case
      */
     bool setNewGoal(const geometry_msgs::msg::PoseStamped &goal, double tolerance);
 
@@ -180,7 +181,8 @@ namespace mbf_abstract_nav
      * @brief Sets a new start pose for the planner execution; the planning loop takes it over in its next cycle.
      * @note Lock-free handover, see has_new_start_: only a single thread may call the setters of this execution.
      * @param start new start pose
-     * @return false if the previous start has not been taken over yet; the new start is dropped in this case
+     * @return false if the planning is not running (state neither STARTED nor PLANNING) or the previous start
+     *         has not been taken over yet; the new start is dropped in this case
      */
     bool setNewStart(const geometry_msgs::msg::PoseStamped &start);
 
@@ -192,7 +194,8 @@ namespace mbf_abstract_nav
      * @param start new start pose
      * @param goal new goal pose
      * @param tolerance tolerance to the new goal for the planning
-     * @return false if the previous start or goal has not been taken over yet; nothing is set in this case
+     * @return false if the planning is not running (state neither STARTED nor PLANNING) or the previous start
+     *         or goal has not been taken over yet; nothing is set in this case
      */
     bool setNewStartAndGoal(const geometry_msgs::msg::PoseStamped& start, const geometry_msgs::msg::PoseStamped& goal,
                             double tolerance);
@@ -271,13 +274,20 @@ namespace mbf_abstract_nav
                                     std::vector<geometry_msgs::msg::PoseStamped>& global_plan) const;
 
     /**
+     * @brief Transforms the plan returned by the planner plugin to the global frame, checks it and stores it.
+     *        Sets the final state: TF_ERROR if the transformation fails, EMPTY_PATH if the plan is empty,
+     *        FOUND_PLAN otherwise. The planning loop ends after it in any case.
+     * @param plan Plan returned by the planner plugin.
+     * @param cost Cost returned by the planner plugin; estimated from the path length if zero.
+     */
+    void tryStoreAsGlobalPlan(const std::vector<geometry_msgs::msg::PoseStamped>& plan, double cost);
+
+    /**
      * @brief Sets the internal state, thread communication safe
      * @param state the current state
      */
     void setState(PlanningState state);
 
-    //! mutex to handle safe thread communication for the planning_ flag.
-    mutable std::mutex planning_mtx_;
 
     //! dynamic reconfigure mutex for a thread safe communication
     mutable std::mutex configuration_mutex_;
@@ -331,8 +341,10 @@ namespace mbf_abstract_nav
     //! planning max retries
     int max_retries_;
 
-    //! main cycle variable of the execution loop
-    bool planning_;
+    //! true from a successful start() until run() is left; start() claims it via compare_exchange, so only one
+    //! caller gets through. start_, goal_ and tolerance_ written by start() are visible in run() via the thread
+    //! creation in AbstractExecutionBase::start().
+    std::atomic<bool> planning_;
 
     //! robot frame used for computing the current robot pose
     std::string robot_frame_;
