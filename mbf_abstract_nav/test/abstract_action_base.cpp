@@ -71,12 +71,14 @@ TEST_F(AbstractActionBaseFixture, cancelAll)
 
     // set the in_use flag --> this should turn to false
     concurrency_slots_[slot].in_use = true;
-    concurrency_slots_[slot].thread_ptr = new std::thread(
-        std::bind(&AbstractActionBaseFixture::run, this, std::ref(concurrency_slots_[slot])));
+    concurrency_slots_[slot].retrigger = false;
+    concurrency_slots_[slot].thread = std::thread(
+        &AbstractActionBaseFixture::run, this, std::ref(concurrency_slots_[slot]));
   }
 
   // cancel all of slots
   cancelAll();
+  shutdown();
 
   // check the result
   for (unsigned char slot = 0; slot != 10; ++slot)

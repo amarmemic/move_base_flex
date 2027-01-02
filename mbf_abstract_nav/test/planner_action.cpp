@@ -77,6 +77,11 @@ struct PlannerActionFixture : public Test
     node_->set_parameter(rclcpp::Parameter("planner_patience", 0.0));
   }
 
+  void TearDown()
+  {
+    planner_action_.shutdown();
+  }
+
   void SetUp()
   {
     ASSERT_TRUE(action_client_->wait_for_action_server(std::chrono::milliseconds(100)));
