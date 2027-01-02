@@ -56,7 +56,8 @@ PlanRefinerAction::PlanRefinerAction(
 
 void PlanRefinerAction::runImpl(
   const GoalHandlePtr & goal_handle,
-  AbstractPlanRefinerExecution & execution)
+  AbstractPlanRefinerExecution & execution,
+  ConcurrencySlot & slot)
 {
   const mbf_msgs::action::RefinePath::Goal & goal = *(goal_handle->get_goal().get());
 
@@ -82,6 +83,16 @@ void PlanRefinerAction::runImpl(
       execution.stop();
       execution.join();
       goal_handle->canceled(result);
+      return;
+    }
+
+    // a new goal for the same slot arrived or shutdown; this goal is still open, so we complete it here
+    // abort, as canceled() is only a valid transition from CANCELING (requested by the client)
+    if (!slot.running_allowed_) {
+      execution.cancel();
+      result->outcome = mbf_msgs::action::RefinePath::Result::CANCELED;
+      result->message = "Goal preempted by a new goal";
+      goal_handle->abort(result);
       return;
     }
 

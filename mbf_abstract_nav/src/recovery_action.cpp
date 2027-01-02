@@ -48,7 +48,8 @@ namespace mbf_abstract_nav
 RecoveryAction::RecoveryAction(const rclcpp::Node::SharedPtr& node, const std::string &name, const mbf_utility::RobotInformation::ConstPtr &robot_info)
   : AbstractActionBase(node, name, robot_info){}
 
-void RecoveryAction::runImpl(const GoalHandlePtr &goal_handle, AbstractRecoveryExecution &execution)
+void RecoveryAction::runImpl(const GoalHandlePtr &goal_handle, AbstractRecoveryExecution &execution,
+                             ConcurrencySlot &slot)
 {
   RCLCPP_DEBUG_STREAM(rclcpp::get_logger(name_), "Start action "  << name_);
 
@@ -70,6 +71,16 @@ void RecoveryAction::runImpl(const GoalHandlePtr &goal_handle, AbstractRecoveryE
       execution.stop();
       execution.join();
       goal_handle->canceled(result);
+      return;
+    }
+
+    // a new goal for the same slot arrived or shutdown; this goal is still open, so we complete it here
+    // abort, as canceled() is only a valid transition from CANCELING (requested by the client)
+    if (!slot.running_allowed_) {
+      execution.cancel();
+      result->outcome = mbf_msgs::action::Recovery::Result::CANCELED;
+      result->message = "Goal preempted by a new goal";
+      goal_handle->abort(result);
       return;
     }
 
